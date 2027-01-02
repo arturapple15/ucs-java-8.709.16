@@ -56,7 +56,9 @@ import com.ucs.server.packets.SendGlobalChatLineMessage;
 import com.ucs.server.packets.SessionRequest;
 import com.ucs.server.packets.SetDeviceTokenMessage;
 import com.ucs.server.packets.VisitedHomeDataMessage;
+import com.ucs.server.json.Json;
 import com.ucs.server.protocol.ByteReader;
+import com.ucs.server.protocol.ByteWriter;
 import com.ucs.server.protocol.Frame;
 import io.netty.channel.ChannelFutureListener;
 import io.netty.channel.ChannelHandlerContext;
@@ -65,11 +67,13 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 
 import java.util.ArrayList;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
 import java.util.Map;
 import java.util.Objects;
+import java.util.Set;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -113,6 +117,7 @@ final class FrameHandler extends SimpleChannelInboundHandler<Frame> implements C
     private final ClanStore clanStore;
     private final AtomicInteger onlinePlayers;
     private final ChatHub chatHub;
+    private final Set<String> processedBillingTransactions = new HashSet<>();
     private final SessionCrypto crypto = new SessionCrypto();
     private final ClanCommandHooks clanHooks = new ClanCommandHooks() {
         @Override
@@ -215,6 +220,7 @@ final class FrameHandler extends SimpleChannelInboundHandler<Frame> implements C
             case LoginRequest.ID -> handleLogin(ctx, frame);
             case KeepAliveMessage.ID -> handleKeepAlive(ctx, frame);
             case 10_905 -> handleNewsSeen(ctx, frame);
+            case 10_151 -> handleGoogleBillingRequest(ctx, frame);
             case ExecuteCommandsMessage.ID -> handleExecuteCommands(ctx, frame);
             case ChangeAvatarNameMessage.ID -> handleChangeAvatarName(ctx, frame);
             case GetDeviceTokenMessage.ID -> handleGetDeviceToken(ctx, frame);
@@ -486,6 +492,118 @@ final class FrameHandler extends SimpleChannelInboundHandler<Frame> implements C
         LOG.info("10108 KeepAliveOk sent: userId={}, payloadBytes={}, encrypted={}",
                 player == null ? "?" : player.account().userId(), payload.length,
                 crypto.state() == SessionState.LOGGED);
+    }
+
+    /**
+     * 10151 GoogleBillingRequestMessage: accept local/fake Play purchase, credit diamonds and
+     * acknowledge with 20152 GoogleBillingProcessedByServerMessage + fresh 24101 OwnHomeData.
+     */
+    private void handleGoogleBillingRequest(ChannelHandlerContext ctx, Frame frame) {
+        byte[] plaintext = decryptLoggedPayload(ctx, frame, "10151");
+        if (plaintext == null) {
+            return;
+        }
+        List<String> values = new ArrayList<>();
+        try {
+            ByteReader reader = new ByteReader(plaintext);
+            for (int i = 0; i < 6 && reader.remaining() > 0; i++) {
+                String value = reader.readString();
+                values.add(value == null ? "" : value);
+            }
+        } catch (RuntimeException e) {
+            LOG.warn("Malformed 10151 GoogleBillingRequest: {}", e.toString());
+            return;
+        }
+        String productId = "";
+        String orderId = "";
+        for (String value : values) {
+            String trimmed = value.trim();
+            if (trimmed.startsWith("{")) {
+                try {
+                    Map<String, Object> json = Json.parseObject(trimmed);
+                    if (productId.isEmpty()) productId = Json.getString(json, "productId", "");
+                    if (orderId.isEmpty()) orderId = Json.getString(json, "orderId", "");
+                } catch (RuntimeException ignored) {
+                    // Non-purchase JSON; scan the remaining fields.
+                }
+            }
+            if (productId.isEmpty() && trimmed.startsWith("com.supercell")) {
+                productId = trimmed;
+            }
+            if (orderId.isEmpty() && trimmed.startsWith("GPA.")) {
+                orderId = trimmed;
+            }
+        }
+        if (productId.isEmpty()) {
+            for (String value : values) {
+                String trimmed = value.trim();
+                if (trimmed.contains(".package") || trimmed.contains(".th")
+                        || trimmed.contains(".builder") || trimmed.contains(".resource")
+                        || trimmed.contains(".gift") || trimmed.contains(".holiday")
+                        || trimmed.contains(".update")) {
+                    productId = trimmed;
+                    break;
+                }
+            }
+        }
+        if (orderId.isEmpty() && !values.isEmpty()) {
+            orderId = values.get(0).trim();
+        }
+        int diamonds = diamondsForProduct(productId);
+        boolean duplicate = !orderId.isEmpty() && !processedBillingTransactions.add(orderId);
+        byte[] ownHomeBody = null;
+        synchronized (player) {
+            if (!duplicate && diamonds > 0) {
+                player.addDiamonds(diamonds);
+                player.markDirty();
+            }
+            accountStore.savePlayerNow(player);
+            if (!duplicate && diamonds > 0) {
+                long nowSeconds = System.currentTimeMillis() / 1000L;
+                ownHomeBody = OwnHomeDataMessage.encode(player, nowSeconds,
+                        currentTimeoutSeconds(nowSeconds));
+            }
+            LOG.info("10151 GoogleBillingRequest: userId={}, orderId={}, productId={}, diamonds={}, duplicate={}, gems={}",
+                    player.account().userId(), orderId, productId, diamonds, duplicate,
+                    player.account().gems());
+        }
+        byte[] processed;
+        try {
+            processed = new ByteWriter(64)
+                    .writeString(orderId)
+                    .writeString(productId)
+                    .writeInt(0)
+                    .toByteArray();
+        } catch (RuntimeException e) {
+            processed = new ByteWriter(8).writeInt(0).toByteArray();
+        }
+        send(ctx, 20_152, 0, crypto.encryptSession(processed));
+        if (ownHomeBody != null) {
+            send(ctx, OwnHomeDataMessage.ID, 0, crypto.encryptSession(ownHomeBody));
+        }
+    }
+
+    private static int diamondsForProduct(String productId) {
+        String id = productId == null ? "" : productId.trim().toLowerCase(Locale.ROOT);
+        String key = id.substring(id.lastIndexOf('.') + 1);
+        int digit = -1;
+        for (int i = key.length() - 1; i >= 0; i--) {
+            char c = key.charAt(i);
+            if (c >= '0' && c <= '9') {
+                digit = c - '0';
+                break;
+            }
+            if (c != 'x') {
+                break;
+            }
+        }
+        if (digit == 7) return 80;
+        if (digit == 1 || digit == 0) return 500;
+        if (digit == 2) return 1200;
+        if (digit == 3) return 2500;
+        if (digit == 4) return 6500;
+        if (digit == 5) return 14000;
+        return 500;
     }
 
     private void handleExecuteCommands(ChannelHandlerContext ctx, Frame frame) {

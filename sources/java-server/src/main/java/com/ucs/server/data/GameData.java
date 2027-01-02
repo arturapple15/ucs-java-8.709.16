@@ -234,6 +234,11 @@ public final class GameData {
             int[] buildTimeSeconds,
             int[] requiredTownHall) {
 
+        /** Number of build/upgrade levels in traps.csv. */
+        public int levelCount() {
+            return buildCost == null ? 0 : buildCost.length;
+        }
+
         /** Highest zero-based level allowed at the given displayed Town Hall (or -1). */
         public int maxLevelForTownHall(int displayedTownHallLevel) {
             int best = -1;

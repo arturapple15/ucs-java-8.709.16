@@ -81,6 +81,8 @@ public final class Trap extends GameObject {
         this.level = level + 1;
         this.constructing = false;
         this.constructionEnd = 0L;
+        json.put("lvl", level);
+        json.remove("const_t");
         workers.deallocate(id);
         if (player != null && gameData != null) {
             int constructionTime = data.constructionTimeAt(Math.max(0, level));

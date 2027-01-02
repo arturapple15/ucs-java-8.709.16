@@ -1421,8 +1421,12 @@ public final class Village {
         return false;
     }
 
-    /** Command 502: start upgrading a building. */
+    /** Command 502: start upgrading a building or trap. */
     public boolean upgradeBuilding(int buildingId, boolean upgradeWithElixir) {
+        Trap trap = findTrap(buildingId);
+        if (trap != null) {
+            return upgradeTrap(trap);
+        }
         Building building = findBuilding(buildingId);
         if (building == null || building.isConstructing()) {
             return false;
@@ -1445,6 +1449,35 @@ public final class Village {
         building.startUpgrading(lastTickSaved, player, workers, data);
         player.setResourceCount(resource, player.resourceCount(resource) - cost);
         player.markDirty();
+        return true;
+    }
+
+    private boolean upgradeTrap(Trap trap) {
+        if (trap.isConstructing()) {
+            return false;
+        }
+        TrapData trapData = trap.data();
+        int oldLevel = trap.level();
+        int nextLevel = oldLevel + 1;
+        if (nextLevel < 0 || nextLevel >= trapData.levelCount()) {
+            return false;
+        }
+        int cost = trapData.buildCostAt(nextLevel);
+        ResourceData resource = data.resourceByName(trapData.buildResourceAt(Math.max(0, oldLevel)));
+        if (resource == null || !hasFreeWorkers() || !player.hasEnoughResources(resource, cost)) {
+            LOG.info("502 UpgradeTrap skipped: userId={}, trapId={}, nextLevel={}, resource={}, cost={}, workers={}",
+                    player.account().userId(), trap.id(), nextLevel, resource == null ? "?" : resource.name(),
+                    cost, hasFreeWorkers());
+            return false;
+        }
+        boolean finished = trap.startConstructing(trap.x(), trap.y(), lastTickSaved, player, workers, data);
+        if (cost > 0) {
+            player.setResourceCount(resource, player.resourceCount(resource) - cost);
+        }
+        player.markDirty();
+        LOG.info("502 UpgradeTrap: userId={}, trapId={}, dataId={}, level={}->{}, resource={}, cost={}, finished={}",
+                player.account().userId(), trap.id(), trapData.globalId(), oldLevel, nextLevel,
+                resource.name(), cost, finished);
         return true;
     }
 

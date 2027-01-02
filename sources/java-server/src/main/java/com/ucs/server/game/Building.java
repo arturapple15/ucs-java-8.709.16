@@ -209,6 +209,9 @@ public final class Building extends GameObject {
             player.setUnitUpgradeLevel(id, level + 1);
         }
         json.remove("unit_upg");
+        if (player != null) {
+            player.markDirty();
+        }
         return true;
     }
 
